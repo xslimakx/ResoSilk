@@ -324,7 +324,13 @@ pub struct Engine {
     pub m_max_red: f32,
     pub m_frames: u64,
     disp_bins: Vec<(usize, usize, f32)>,
-    out_pow: Vec<f32>,
+    /// the reduction really applied per bin (after smoothing and mix), max over channels
+    appl: Vec<f32>,
+    /// display analysis: the audio, 4x zero-padded (the true shape between the bins)
+    dspec: Vec<Complex32>,
+    dpow_in: Vec<f32>,
+    dpow_out: Vec<f32>,
+    dcount: usize,
 }
 
 impl Engine {
@@ -400,7 +406,11 @@ impl Engine {
             m_max_red: 0.0,
             m_frames: 0,
             disp_bins: Vec::new(),
-            out_pow: z(nb),
+            appl: z(nb),
+            dspec: zc(nb),
+            dpow_in: z(nb),
+            dpow_out: z(nb),
+            dcount: 0,
         };
         e.configure();
         e
@@ -458,8 +468,8 @@ impl Engine {
         self.win = sqrt_hann(self.n);
         self.cache_editor = None;
         self.cache_time = (-1.0, -1.0, 0, 0);
-        let nb = self.m / 2 + 1;
-        let df = self.fs / self.m as f32;
+        let nb = 4 * self.n / 2 + 1;
+        let df = self.fs / (4 * self.n) as f32;
         // display: every display point reads the bins of its slice of the log axis
         self.disp_bins.clear();
         let r = (DISP_HI / DISP_LO).ln();
@@ -646,6 +656,15 @@ impl Engine {
         let link = if self.ch == 2 { s.link.clamp(0.0, 1.0) } else { 0.0 };
         let min_half_gain = 1.5 * (self.m / n) as f32;
         let mut max_red = 0.0f32;
+        let frame_rate = self.fs / hop as f32;
+        let every = ((frame_rate / 60.0).ceil() as usize).max(1);
+        self.dcount += 1;
+        let disp_now = self.dcount >= every;
+        if disp_now {
+            self.dcount = 0;
+        }
+        let dpi = self.plans.iter().position(|p| p.m == 4 * n).unwrap_or(0);
+        let dfwd = self.plans[dpi].fwd.clone();
         for c in 0..self.ch {
             // linked detection: mix of this channel and the sum
             for k in 0..nb {
@@ -703,26 +722,48 @@ impl Engine {
             for k in 0..nb {
                 let r = self.rs[c][k] * self.listen[k];
                 self.red[k] = r;
-                if k > 0 && (k as f32 * df) > 20.0 && (k as f32 * df) < 20000.0 {
-                    max_red = max_red.max(self.rs[c][k]);
-                }
             }
             // smooth in the dB domain (bounded filter length, no time-aliasing clicks)
             smooth_log(&self.red[..nb], &mut self.redsm[..nb], &mut self.prefix, 0.0, min_half_gain);
             for k in 0..nb {
                 self.gain[k] = 10f32.powf(-self.redsm[k] / 20.0);
                 self.spec[c][k] *= self.gain[k];
+                // what the listener really gets: wet and dry are mixed as amplitudes
+                let a = -20.0 * (s.mix * self.gain[k] + (1.0 - s.mix)).max(1e-6).log10();
+                self.appl[k] = if c == 0 { a } else { self.appl[k].max(a) };
+                let fk = k as f32 * df;
+                if fk > 20.0 && fk < 20000.0 {
+                    max_red = max_red.max(a);
+                }
             }
             self.spec[c][0].im = 0.0;
             self.spec[c][nb - 1].im = 0.0;
-            // display: output power
-            if c == 0 {
-                for k in 0..nb {
-                    self.out_pow[k] = self.spec[0][k].norm_sqr();
+            // display (~60 per second): the audio of this channel, 4x zero-padded; the output
+            // is the same spectrum through this frame's real gain curve
+            if disp_now {
+                let md = 4 * n;
+                let nbd = md / 2 + 1;
+                for i in 0..n {
+                    self.frame[i] = self.inbuf[c][i] * self.win[i];
                 }
-            } else {
-                for k in 0..nb {
-                    self.out_pow[k] = 0.5 * (self.out_pow[k] + self.spec[1][k].norm_sqr());
+                self.frame[n..md].iter_mut().for_each(|v| *v = 0.0);
+                let _ = dfwd.process_with_scratch(&mut self.frame[..md], &mut self.dspec[..nbd], &mut self.scratch_f);
+                let ratio = m as f32 / md as f32;
+                let w = 1.0 / self.ch as f32;
+                for j in 0..nbd {
+                    let pw = self.dspec[j].norm_sqr();
+                    let kf = j as f32 * ratio;
+                    let k0 = (kf as usize).min(nb - 2);
+                    let t = kf - k0 as f32;
+                    let g = self.gain[k0] + (self.gain[k0 + 1] - self.gain[k0]) * t;
+                    let gm = s.mix * g + (1.0 - s.mix);
+                    if c == 0 {
+                        self.dpow_in[j] = w * pw;
+                        self.dpow_out[j] = w * pw * gm * gm;
+                    } else {
+                        self.dpow_in[j] += w * pw;
+                        self.dpow_out[j] += w * pw * gm * gm;
+                    }
                 }
             }
             // synthesis
@@ -742,21 +783,44 @@ impl Engine {
         self.m_max_red = max_red;
         self.m_frames += 1;
 
-        // ---- display data (input = detection, output, reduction)
-        for (i, &(a, b, _)) in self.disp_bins.iter().enumerate() {
-            let mut pin = 0.0f32;
-            let mut pout = 0.0f32;
-            let mut red = 0.0f32;
-            for k in a..b {
-                let pi = if self.ch == 2 { 0.5 * (self.pow[0][k] + self.pow[1][k]) } else { self.pow[0][k] };
-                pin = pin.max(pi);
-                pout = pout.max(self.out_pow[k]);
-                let r = if self.ch == 2 { self.rs[0][k].max(self.rs[1][k]) } else { self.rs[0][k] };
-                red = red.max(r);
+        // ---- display data (input, output: real calibrated levels; reduction: really applied)
+        if disp_now {
+            let nbd = 2 * n + 1;
+            let ratio = m as f32 / (4 * n) as f32;
+            let cal_d = cal; // same window, zero padding does not change the level
+            let dbp = |v: f32| 10.0 * (v + 1e-14).log10() + cal_d;
+            for (i, &(a, b, kf)) in self.disp_bins.iter().enumerate() {
+                let (vin, vout);
+                if b - a <= 2 {
+                    let k0 = (kf.floor() as usize).clamp(1, nbd - 2);
+                    let t = (kf - k0 as f32).clamp(0.0, 1.0);
+                    vin = dbp(self.dpow_in[k0]) * (1.0 - t) + dbp(self.dpow_in[k0 + 1]) * t;
+                    vout = dbp(self.dpow_out[k0]) * (1.0 - t) + dbp(self.dpow_out[k0 + 1]) * t;
+                } else {
+                    let (mut p1, mut p2) = (0.0f32, 0.0f32);
+                    for k in a..b.min(nbd) {
+                        p1 = p1.max(self.dpow_in[k]);
+                        p2 = p2.max(self.dpow_out[k]);
+                    }
+                    vin = dbp(p1);
+                    vout = dbp(p2);
+                }
+                self.d_in[i] = vin;
+                self.d_out[i] = vout;
+                // the reduction at the processing resolution: max over the bins this point covers
+                let ka = a as f32 * ratio;
+                let kb = b as f32 * ratio;
+                let k0 = (ka.floor() as usize).clamp(0, nb - 2);
+                let k1 = (kb.ceil() as usize).clamp(k0 + 1, nb - 1);
+                let red = if k1 - k0 <= 1 {
+                    let kc = kf * ratio;
+                    let t = (kc - k0 as f32).clamp(0.0, 1.0);
+                    self.appl[k0] + (self.appl[k0 + 1] - self.appl[k0]) * t
+                } else {
+                    self.appl[k0..=k1].iter().fold(0.0f32, |m, v| m.max(*v))
+                };
+                self.d_red[i] = red;
             }
-            self.d_in[i] = 10.0 * (pin + 1e-14).log10() + cal;
-            self.d_out[i] = 10.0 * (pout + 1e-14).log10() + cal;
-            self.d_red[i] = red * s.mix;
         }
     }
 }

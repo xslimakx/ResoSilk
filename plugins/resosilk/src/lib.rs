@@ -187,7 +187,7 @@ impl Plugin for ResoSilk {
                 Shared::put(&sh.d_out[i], e.d_out[i]);
                 Shared::put(&sh.d_red[i], e.d_red[i]);
             }
-            Shared::put(&sh.max_red, e.m_max_red * s.mix);
+            Shared::put(&sh.max_red, e.m_max_red);
             sh.frames.fetch_add(1, Ordering::Relaxed);
         }
         Shared::put(&sh.in_peak, Shared::get(&sh.in_peak).max(ipk));

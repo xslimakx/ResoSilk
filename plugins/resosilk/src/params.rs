@@ -251,6 +251,9 @@ pub struct UiState {
     pub preset: String,
     /// editor size 0..3
     pub size: u8,
+    /// draw the spectrum tilted 4.5 dB/oct (off = true dBFS levels)
+    #[serde(default)]
+    pub tilt: bool,
 }
 
 #[derive(Params)]

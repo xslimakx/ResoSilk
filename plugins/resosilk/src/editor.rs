@@ -343,13 +343,13 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
         let now = ctx.input(|i| i.time);
         let stereo = sh.channels.load(Ordering::Relaxed) > 1;
 
-        // ---- display data: rise fast, fall smooth
+        // ---- display data: peaks show at once (true value), then fall smoothly
         let frames = sh.frames.load(Ordering::Relaxed);
         let fresh = frames != st.frames;
         st.frames = frames;
         for i in 0..DISP {
             let (vi, vo, vr) = (Shared::get(&sh.d_in[i]), Shared::get(&sh.d_out[i]), Shared::get(&sh.d_red[i]));
-            let fall = |cur: &mut f32, v: f32, rate: f32| *cur = if v > *cur { *cur + 0.6 * (v - *cur) } else { *cur + rate * (v - *cur) };
+            let fall = |cur: &mut f32, v: f32, rate: f32| *cur = if v > *cur { v } else { *cur + rate * (v - *cur) };
             if fresh {
                 fall(&mut st.d_in[i], vi, 0.18);
                 fall(&mut st.d_out[i], vo, 0.18);
@@ -567,9 +567,17 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                 }
             }
             // spectra: input (filled), output (line); tilted 4.5 dB/oct around 1 kHz so music reads flat
-            let tilt = |i: usize| 4.5 * (i as f32 / (DISP - 1) as f32 * lnr / std::f32::consts::LN_2 - (1000.0f32 / DISP_LO).log2());
-            let sm = |v: &[f32], i: usize| 0.25 * v[i.saturating_sub(1)] + 0.5 * v[i] + 0.25 * v[(i + 1).min(DISP - 1)];
-            let pin: Vec<Pos2> = (0..DISP).map(|i| Pos2::new(xs[i], ydb(sm(&st.d_in, i) + tilt(i)))).collect();
+            let tilted = p.ui.read().map(|u| u.tilt).unwrap_or(false);
+            let tilt = |i: usize| if tilted { 4.5 * (i as f32 / (DISP - 1) as f32 * lnr / std::f32::consts::LN_2 - (1000.0f32 / DISP_LO).log2()) } else { 0.0 };
+            // dBFS scale of the spectrum (a sine reads its own level)
+            for d in [-24, -48, -72] {
+                let y = ydb(d as f32);
+                gp.text(Pos2::new(gi.left() + 4.0, y), Align2::LEFT_CENTER, format!("{d}"), font(9.0), FAINT);
+            }
+            if tilted {
+                gp.text(Pos2::new(gi.left() + 4.0, gi.bottom() - 22.0), Align2::LEFT_CENTER, "tilt 4.5 dB/oct", font(9.0), FAINT);
+            }
+            let pin: Vec<Pos2> = (0..DISP).map(|i| Pos2::new(xs[i], ydb(st.d_in[i] + tilt(i)))).collect();
             nyashk_common::analyzer::draw_spectrum(&gp, gi, &pin, Color32::from_rgba_unmultiplied(150, 130, 210, 34), Color32::from_rgba_unmultiplied(170, 150, 230, 90));
             let pout: Vec<Pos2> = (0..DISP).map(|i| Pos2::new(xs[i], ydb(st.d_out[i] + tilt(i)))).collect();
             gp.add(Shape::line(nyashk_common::analyzer::smooth_line(&pout, 3), PathStroke::new(1.3, Color32::from_rgba_unmultiplied(235, 230, 250, 150))));
@@ -759,9 +767,18 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             if let Some(q) = pointer {
                 if gi.contains(q) && st.node_drag.is_none() {
                     let f = xf(q.x);
-                    let t = if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") };
+                    let di = (((f / DISP_LO).ln() / lnr * (DISP - 1) as f32).round() as usize).min(DISP - 1);
+                    let lvl = Shared::get(&sh.d_in[di]);
+                    let cut = Shared::get(&sh.d_red[di]);
+                    let fs_txt = if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") };
+                    let t = if lvl > -140.0 { format!("{fs_txt} · {lvl:.1} dBFS · cut -{cut:.1} dB") } else { fs_txt };
                     gp.line_segment([Pos2::new(q.x, gi.top()), Pos2::new(q.x, gi.bottom())], Stroke::new(1.0, Color32::from_white_alpha(14)));
-                    gp.text(Pos2::new(q.x + 5.0, gi.top() + 10.0), Align2::LEFT_CENTER, t, font(10.0), DIM);
+                    let right = q.x > gi.center().x;
+                    let tp = Pos2::new(if right { q.x - 6.0 } else { q.x + 6.0 }, gi.bottom() - 24.0);
+                    let al = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                    let tr = gp.text(tp, al, &t, font(10.5), TXT);
+                    gp.rect_filled(tr.expand2(Vec2::new(5.0, 3.0)), CornerRadius::same(5), Color32::from_rgba_unmultiplied(16, 14, 21, 220));
+                    gp.text(tp, al, t, font(10.5), TXT);
                 }
             }
             let mrt = format!("max -{:.1} dB", st.peak_red);
@@ -1050,6 +1067,12 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                                     }
                                 });
                                 ui.add_space(6.0);
+                                let mut tl = p.ui.read().map(|u| u.tilt).unwrap_or(false);
+                                if ui.checkbox(&mut tl, "Spectrum tilt 4.5 dB/oct (off = true dBFS)").changed() {
+                                    if let Ok(mut u) = p.ui.write() {
+                                        u.tilt = tl;
+                                    }
+                                }
                                 let mut lock = keep_q;
                                 if ui.checkbox(&mut lock, "Quality lock (keep quality on preset load)").changed() {
                                     if let Ok(mut u) = p.ui.write() {

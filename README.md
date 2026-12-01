@@ -19,7 +19,7 @@ ResoSilk finds the resonances of a signal while it plays and cuts them on the fl
 | | SHARPNESS | Width of the cuts (0 … 10): high = narrow and deep (ringing, whistles), low = broad (general build-up). |
 | | SELECTIVITY | Threshold of what counts as a resonance (0 … 10): high = only the most prominent peaks, low = nearly everything that pokes out. |
 | SPEED | ATTACK / RELEASE | How fast cuts appear and let go (0.5 … 100 ms / 5 … 500 ms). Frequency dependent: faster in the highs, slower in the lows. Slow attack lets transients through; slow attack and release turn ResoSilk into a tonal balancer. |
-| Graph | | Incoming spectrum (filled), outgoing spectrum (line) and the cuts hanging from the top (rose). The lavender line is the band editor's sensitivity curve; shaded areas are not processed. |
+| Graph | | Incoming spectrum (filled), outgoing spectrum (line) and the cuts hanging from the top (rose). All real, measured values: the spectrum is calibrated in dBFS (a sine reads its own level at its own frequency; a 4x zero-padded analysis shows the true shape between FFT bins), and the cuts are the gain really applied to the audio, mix included. Hover for frequency, level and cut under the cursor. The lavender line is the band editor's sensitivity curve; shaded areas are not processed. |
 | | nodes | Drag = frequency and sensitivity · Ctrl/Cmd-drag = Q · wheel = Q · Ctrl/Cmd-wheel = band balance · Shift = fine · double-click = on / off · right-click = type / slope menu · Alt-drag = listen while dragging |
 | BAND EDITOR | LOW CUT / HIGH CUT | No processing below / above the frequency; slope 6, 12, 24 or 48 dB/oct |
 | | BAND 1 … 4 | Peak, Low shelf, High shelf, Band shelf, Band reject (no processing in the band), Tilt. FREQ (type "6300", "6k3" or "6,3k"), SENS (more or less processing there), Q, BALANCE (stereo focus of the band). |
@@ -38,7 +38,7 @@ ResoSilk finds the resonances of a signal while it plays and cuts them on the fl
 | Header | presets | Factory and user presets (‹ › to step, click the name to browse and search, SAVE to store your own in `Documents/ResoSilk/Presets`) |
 | | A / B | Two settings to compare; A›B copies the current one to the other slot |
 | | undo / redo | Every change, separately for A and B |
-| | ☰ | Reduction graph range (6 / 12 / 30 dB), quality lock (presets keep your quality), window size (80 … 150 %) |
+| | ☰ | Reduction graph range (6 / 12 / 30 dB), optional 4.5 dB/oct spectrum tilt (off by default = true dBFS), quality lock (presets keep your quality), window size (80 … 150 %) |
 | | ⏻ | Soft bypass (latency compensated) |
 
 Input trim is a hidden parameter: automate it from the host.

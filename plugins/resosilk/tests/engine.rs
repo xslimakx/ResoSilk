@@ -284,3 +284,60 @@ fn bench() {
         eprintln!("BENCH {res:?} {os}x: {:.1}% of one core (1 s stereo)", t.elapsed().as_secs_f64() * 100.0);
     }
 }
+
+/// What the graph shows is what happens to the audio: the reduction drawn at a resonance's
+/// frequency matches the measured drop of that tone (with mix too), and the "max" readout is
+/// not more than the deepest real cut.
+#[test]
+fn display_shows_the_real_reduction() {
+    use resosilk::engine::{DISP, DISP_HI, DISP_LO};
+    let len = 96000;
+    let f = 2500.0;
+    for (mix, sharp) in [(1.0, 4.0), (0.5, 4.0), (1.0, 9.0)] {
+        let x = signal(len, 11, &[(f, 0.25)], 0.25);
+        let s = Settings { depth: 12.0, mix, sharpness: sharp, ..Settings::default() };
+        let mut e = Engine::new(FS);
+        e.set(&s);
+        e.reset();
+        let lat = e.latency();
+        let mut y = Vec::with_capacity(len);
+        let mut shown = Vec::new();
+        let mut maxr = Vec::new();
+        let di = ((f / DISP_LO).ln() / (DISP_HI / DISP_LO).ln() * (DISP - 1) as f32).round() as usize;
+        let mut last = 0;
+        for i in 0..len {
+            y.push(e.process([x[i], x[i]], [0.0; 2])[0]);
+            if i >= 48000 && e.m_frames != last {
+                last = e.m_frames;
+                shown.push(e.d_red[di]);
+                maxr.push(e.m_max_red);
+            }
+        }
+        let measured = db(tone(&x, f, 48000 - lat, len - lat)) - db(tone(&y, f, 48000, len));
+        let avg = shown.iter().sum::<f32>() / shown.len() as f32;
+        let avg_max = maxr.iter().sum::<f32>() / maxr.len() as f32;
+        eprintln!("DISPLAY mix {mix} sharp {sharp}: measured {measured:.2} dB, graph {avg:.2} dB, max readout {avg_max:.2} dB");
+        assert!((avg - measured).abs() < 1.0, "mix {mix} sharp {sharp}: graph {avg:.2} dB vs real {measured:.2} dB");
+        assert!(avg_max >= measured - 1.0 && avg_max < measured + 3.0, "max readout {avg_max:.2} vs real {measured:.2}");
+    }
+}
+
+/// The spectrum is calibrated: a sine reads its own level (dBFS) at its own frequency.
+#[test]
+fn spectrum_shows_real_level_and_frequency() {
+    use resosilk::engine::{DISP, DISP_HI, DISP_LO};
+    for (f, amp) in [(60.0f32, 0.5f32), (440.0, 0.25), (1000.0, 1.0), (7000.0, 0.1), (15000.0, 0.05)] {
+        let x: Vec<f32> = (0..30000).map(|i| amp * (std::f32::consts::TAU * f * i as f32 / FS as f32).sin()).collect();
+        let mut e = Engine::new(FS);
+        e.set(&Settings { depth: 0.0, ..Settings::default() });
+        for v in &x {
+            e.process([*v, *v], [0.0; 2]);
+        }
+        let (imax, vmax) = e.d_in.iter().enumerate().fold((0, -999.0f32), |m, (i, v)| if *v > m.1 { (i, *v) } else { m });
+        let fshown = DISP_LO * ((DISP_HI / DISP_LO).ln() * imax as f32 / (DISP - 1) as f32).exp();
+        let cents = 1200.0 * (fshown / f).log2();
+        eprintln!("SPECTRUM {f} Hz {:.1} dBFS: shown {fshown:.1} Hz ({cents:+.0} cents), {vmax:.2} dB", 20.0 * amp.log10());
+        assert!((vmax - 20.0 * amp.log10()).abs() < 1.0, "{f} Hz level {vmax:.2}");
+        assert!(cents.abs() < 40.0, "{f} Hz shown at {fshown:.1}");
+    }
+}
