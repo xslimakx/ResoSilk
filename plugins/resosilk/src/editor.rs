@@ -43,6 +43,8 @@ const BAND_NAME: [&str; 6] = ["LOW CUT", "1", "2", "3", "4", "HIGH CUT"];
 #[derive(Clone, Copy, PartialEq)]
 enum Popup {
     Preset,
+    Selection,
+    Offline,
     Settings,
     BandType(usize),
     Slope(usize),
@@ -51,6 +53,11 @@ enum Popup {
 
 struct Gui {
     sel: usize,
+    multi: [bool; 6],
+    box_start: Option<Pos2>,
+    drag_from: Option<(Pos2, [(f32, f32); 6], Vec<f32>)>,
+    browse_orig: Option<(Snap, String)>,
+    save_tags: String,
     node_drag: Option<(usize, bool)>,
     alt_listen: bool,
     latched_listen: bool,
@@ -64,7 +71,7 @@ struct Gui {
     popup: Option<(Popup, Pos2)>,
     search: String,
     save_name: String,
-    user: Vec<String>,
+    user: Vec<(String, Vec<String>)>,
     edit: Option<(String, String)>,
     peak_red: f32,
     peak_t: f64,
@@ -94,11 +101,12 @@ fn theme(ctx: &egui::Context) {
     v.override_text_color = Some(TXT);
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(10);
-    v.window_stroke = Stroke::new(1.0, EDGE);
+    v.window_stroke = Stroke::new(1.0_f32, EDGE);
     v.widgets.hovered.weak_bg_fill = Color32::from_white_alpha(18);
-    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.weak_bg_fill = PANEL_HI;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, EDGE);
     v.selection.bg_fill = ACC.gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0, ACC);
+    v.selection.stroke = Stroke::new(1.0_f32, ACC);
     ctx.set_visuals(v);
 }
 
@@ -113,7 +121,7 @@ fn set_once<P: Param>(setter: &ParamSetter, p: &P, v: P::Plain) {
 
 fn panel(ui: &Ui, r: Rect, title: &str) {
     ui.painter().rect_filled(r, CornerRadius::same(12), PANEL);
-    ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, EDGE), StrokeKind::Inside);
+    ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0_f32, EDGE), StrokeKind::Inside);
     if !title.is_empty() {
         ui.painter().text(Pos2::new(r.left() + 16.0, r.top() + 18.0), Align2::LEFT_CENTER, title, bold(10.5), DIM);
     }
@@ -166,7 +174,7 @@ fn knob(ui: &mut Ui, setter: &ParamSetter, p: &FloatParam, c: Pos2, r: f32, id: 
         pa.circle_filled(c, r + 4.0, accent.gamma_multiply(0.06));
     }
     pa.circle_filled(c, inner, if hov { PANEL_HI } else { Color32::from_rgb(31, 28, 40) });
-    pa.circle_stroke(c, inner, Stroke::new(1.0, EDGE));
+    pa.circle_stroke(c, inner, Stroke::new(1.0_f32, EDGE));
     let tw = (r * 0.09).clamp(3.0, 5.0);
     pa.add(Shape::line(arc(0.0, 1.0, r), PathStroke::new(tw, TRACK)));
     let from = if bipolar { 0.5 } else { 0.0 };
@@ -174,7 +182,7 @@ fn knob(ui: &mut Ui, setter: &ParamSetter, p: &FloatParam, c: Pos2, r: f32, id: 
         pa.add(Shape::line(arc(from.min(norm), from.max(norm), r), PathStroke::new(tw, accent)));
     }
     let a = a0 + norm * sweep;
-    pa.line_segment([c + Vec2::angled(a) * (inner * 0.35), c + Vec2::angled(a) * (inner - 3.0)], Stroke::new(2.4, TXT));
+    pa.line_segment([c + Vec2::angled(a) * (inner * 0.35), c + Vec2::angled(a) * (inner - 3.0)], Stroke::new(2.4_f32, TXT));
     if !label.is_empty() {
         pa.text(c - Vec2::new(0.0, r + 12.0), Align2::CENTER_CENTER, label, bold(10.0), DIM);
     }
@@ -199,6 +207,10 @@ fn knob(ui: &mut Ui, setter: &ParamSetter, p: &FloatParam, c: Pos2, r: f32, id: 
     resp.on_hover_text("Drag or scroll · Shift = fine · double-click = default · right-click = type a value");
 }
 
+fn set_raw(setter: &ParamSetter, p: &impl Param, v: f32) {
+    setter.set_parameter_normalized(p, v);
+}
+
 fn set_norm(setter: &ParamSetter, p: &impl Param, v: f32) {
     setter.begin_set_parameter(p);
     setter.set_parameter_normalized(p, v);
@@ -217,7 +229,7 @@ fn segments(ui: &mut Ui, r: Rect, items: &[&str], cur: usize, id: &str, col: Col
         let on = i == cur;
         if on {
             pa.rect_filled(cell, CornerRadius::same(6), PANEL_HI);
-            pa.rect_stroke(cell, CornerRadius::same(6), Stroke::new(1.0, col.gamma_multiply(0.75)), StrokeKind::Inside);
+            pa.rect_stroke(cell, CornerRadius::same(6), Stroke::new(1.0_f32, col.gamma_multiply(0.75)), StrokeKind::Inside);
         } else if resp.hovered() {
             pa.rect_filled(cell, CornerRadius::same(6), Color32::from_white_alpha(8));
         }
@@ -233,7 +245,7 @@ fn pill(ui: &mut Ui, r: Rect, text: &str, on: bool, id: &str, col: Color32, tip:
     let resp = ui.interact(r, egui::Id::new(id), Sense::click()).on_hover_text(tip);
     let pa = ui.painter();
     pa.rect_filled(r, CornerRadius::same(8), if on { PANEL_HI } else if resp.hovered() { Color32::from_white_alpha(10) } else { TRACK });
-    pa.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, if on { col.gamma_multiply(0.8) } else { EDGE }), StrokeKind::Inside);
+    pa.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, if on { col.gamma_multiply(0.8) } else { EDGE }), StrokeKind::Inside);
     if !text.is_empty() {
         pa.text(r.center(), Align2::CENTER_CENTER, text, bold(10.5), if on { col } else { DIM });
     }
@@ -244,13 +256,13 @@ fn icon_btn(ui: &mut Ui, r: Rect, id: &str, tip: &str, enabled: bool) -> egui::R
     let resp = ui.interact(r, egui::Id::new(id), if enabled { Sense::click() } else { Sense::hover() }).on_hover_text(tip);
     let pa = ui.painter();
     pa.rect_filled(r, CornerRadius::same(7), if resp.hovered() && enabled { Color32::from_white_alpha(12) } else { TRACK });
-    pa.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, EDGE), StrokeKind::Inside);
+    pa.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, EDGE), StrokeKind::Inside);
     resp
 }
 
 fn arrow(ui: &Ui, c: Pos2, left: bool, col: Color32) {
     let s = if left { -1.0 } else { 1.0 };
-    ui.painter().add(Shape::line(vec![c + Vec2::new(-2.5 * s, -5.0), c + Vec2::new(2.5 * s, 0.0), c + Vec2::new(-2.5 * s, 5.0)], PathStroke::new(1.8, col)));
+    ui.painter().add(Shape::line(vec![c + Vec2::new(-2.5 * s, -5.0), c + Vec2::new(2.5 * s, 0.0), c + Vec2::new(-2.5 * s, 5.0)], PathStroke::new(1.8_f32, col)));
 }
 
 /// undo / redo curved arrow
@@ -261,13 +273,13 @@ fn curl(ui: &Ui, c: Pos2, redo: bool, col: Color32) {
         c + Vec2::new(-s * a.cos() * 6.0, -a.sin() * 5.0 + 2.5)
     }).collect();
     let tip = pts[0];
-    ui.painter().add(Shape::line(pts, PathStroke::new(1.7, col)));
-    ui.painter().add(Shape::line(vec![tip + Vec2::new(s * 0.5, -4.0), tip, tip + Vec2::new(-s * 4.0, -0.5)], PathStroke::new(1.7, col)));
+    ui.painter().add(Shape::line(pts, PathStroke::new(1.7_f32, col)));
+    ui.painter().add(Shape::line(vec![tip + Vec2::new(s * 0.5, -4.0), tip, tip + Vec2::new(-s * 4.0, -0.5)], PathStroke::new(1.7_f32, col)));
 }
 
 fn headphones(ui: &Ui, c: Pos2, col: Color32) {
     let pts: Vec<Pos2> = (0..=16).map(|k| c + Vec2::angled(std::f32::consts::PI * (1.0 + k as f32 / 16.0)) * 6.0).collect();
-    ui.painter().add(Shape::line(pts, PathStroke::new(1.6, col)));
+    ui.painter().add(Shape::line(pts, PathStroke::new(1.6_f32, col)));
     ui.painter().rect_filled(Rect::from_center_size(c + Vec2::new(-5.5, 2.5), Vec2::new(3.0, 6.0)), CornerRadius::same(1), col);
     ui.painter().rect_filled(Rect::from_center_size(c + Vec2::new(5.5, 2.5), Vec2::new(3.0, 6.0)), CornerRadius::same(1), col);
 }
@@ -291,7 +303,7 @@ fn type_icon(ui: &Ui, r: Rect, k: PKind, col: Color32) {
             Pos2::new(r.left() + t * r.width(), r.bottom() - 2.0 - y * (r.height() - 4.0))
         })
         .collect();
-    ui.painter().add(Shape::line(pts, PathStroke::new(1.6, col)));
+    ui.painter().add(Shape::line(pts, PathStroke::new(1.6_f32, col)));
 }
 
 /// filled area hanging from `top` down to the points
@@ -310,13 +322,18 @@ fn hang(painter: &egui::Painter, top: f32, pts: &[Pos2], fill: Color32, line: Co
         }
     }
     painter.add(Shape::mesh(mesh));
-    painter.add(Shape::line(pts.to_vec(), PathStroke::new(1.5, line)));
+    painter.add(Shape::line(pts.to_vec(), PathStroke::new(1.5_f32, line)));
 }
 
 pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
     let state = params.editor_state.clone();
     let gui = Gui {
         sel: 1,
+        multi: [false, true, false, false, false, false],
+        box_start: None,
+        drag_from: None,
+        browse_orig: None,
+        save_tags: String::new(),
         node_drag: None,
         alt_listen: false,
         latched_listen: false,
@@ -381,7 +398,37 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             _ => {}
         }
         let keep_q = p.ui.read().map(|u| u.quality_lock).unwrap_or(false);
+        let keep_d = p.ui.read().map(|u| u.delta_lock).unwrap_or(false);
 
+        let popup_at_start = st.popup;
+        // arrow keys step through the preset list while it is open (taken before any widget sees them)
+        let browsing = matches!(st.popup, Some((Popup::Preset, _)));
+        let (key_up, key_down) = if browsing {
+            ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)))
+        } else {
+            (false, false)
+        };
+        // band listen with the dry signal, tooltips on / off
+        sh.listen_dry.store(p.ui.read().map(|u| u.listen_dry).unwrap_or(false), Ordering::Relaxed);
+        let tips = !p.ui.read().map(|u| u.no_tooltips).unwrap_or(false);
+        ctx.style_mut(|s| s.interaction.tooltip_delay = if tips { 0.5 } else { 1.0e9 });
+        // a new, untouched instance starts with the user's default
+        let first = !p.ui.read().map(|u| u.initialized).unwrap_or(true);
+        if first {
+            if let Some(d) = presets::load_default() {
+                let fresh = presets::factory_snap(p, &FACTORY[0]);
+                if presets::snapshot(p).iter().zip(fresh.iter()).all(|(a, b)| (a.1 - b.1).abs() < 1e-6) {
+                    presets::apply(setter, p, &d, false);
+                    if let Ok(mut u) = p.ui.write() {
+                        u.preset = "Default (user)".into();
+                    }
+                }
+            }
+            if let Ok(mut u) = p.ui.write() {
+                u.initialized = true;
+            }
+            st.last = None;
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ctx, |ui| {
             let o = ui.max_rect().min;
             let at = |x: f32, y: f32| Pos2::new(o.x + x, o.y + y);
@@ -398,7 +445,7 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             // preset browser: ‹ name › + save
             let pr = rect(300.0, 13.0, 280.0, 30.0);
             let pname = p.ui.read().map(|u| if u.preset.is_empty() { "Default".to_string() } else { u.preset.clone() }).unwrap_or_default();
-            let all = || -> Vec<String> { FACTORY.iter().map(|f| f.name.to_string()).chain(presets::user_list().into_iter().map(|n| format!("User: {n}"))).collect() };
+            let all = || -> Vec<String> { FACTORY.iter().map(|f| f.name.to_string()).chain(presets::user_list().into_iter().map(|n| format!("User: {}", n.name))).collect() };
             let load = |name: &str| -> Option<Snap> {
                 if let Some(n) = name.strip_prefix("User: ") {
                     presets::user_load(n)
@@ -416,11 +463,12 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             let nr = rect(332.0, 13.0, 216.0, 30.0);
             let nresp = ui.interact(nr, egui::Id::new("pname"), Sense::click()).on_hover_text("Presets");
             pa.rect_filled(nr, CornerRadius::same(7), if nresp.hovered() { PANEL_HI } else { TRACK });
-            pa.rect_stroke(nr, CornerRadius::same(7), Stroke::new(1.0, EDGE), StrokeKind::Inside);
+            pa.rect_stroke(nr, CornerRadius::same(7), Stroke::new(1.0_f32, EDGE), StrokeKind::Inside);
             pa.text(nr.center(), Align2::CENTER_CENTER, &pname, bold(11.5), TXT);
             if nresp.clicked() {
-                st.user = presets::user_list();
+                st.user = presets::user_list().into_iter().map(|u| (u.name, u.tags)).collect();
                 st.search.clear();
+                st.browse_orig = Some((presets::snapshot(p), pname.clone()));
                 st.popup = if matches!(st.popup, Some((Popup::Preset, _))) { None } else { Some((Popup::Preset, nr.left_bottom() + Vec2::new(0.0, 4.0))) };
             }
             if icon_btn(ui, rect(552.0, 13.0, 28.0, 30.0), "pnext", "Next preset", true).clicked() {
@@ -486,7 +534,7 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             }
             for k in 0..3 {
                 let y = gr.center().y - 6.0 + 6.0 * k as f32;
-                pa.line_segment([Pos2::new(gr.left() + 9.0, y), Pos2::new(gr.right() - 9.0, y)], Stroke::new(1.6, DIM));
+                pa.line_segment([Pos2::new(gr.left() + 9.0, y), Pos2::new(gr.right() - 9.0, y)], Stroke::new(1.6_f32, DIM));
             }
             // bypass
             let byp = p.bypass.value();
@@ -499,8 +547,8 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                 let col = if !byp { ACC } else { DIM };
                 let a0 = -std::f32::consts::FRAC_PI_2 + 0.75;
                 let pts: Vec<Pos2> = (0..=24).map(|k| c + Vec2::angled(a0 + (std::f32::consts::TAU - 1.5) * k as f32 / 24.0) * 7.0).collect();
-                pa.add(Shape::line(pts, PathStroke::new(1.8, col)));
-                pa.line_segment([c + Vec2::new(0.0, -9.0), c + Vec2::new(0.0, -2.0)], Stroke::new(1.8, col));
+                pa.add(Shape::line(pts, PathStroke::new(1.8_f32, col)));
+                pa.line_segment([c + Vec2::new(0.0, -9.0), c + Vec2::new(0.0, -2.0)], Stroke::new(1.8_f32, col));
             }
 
             // =========================================================== left: main + speed
@@ -523,7 +571,7 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             // =========================================================== graph
             let g = rect(248.0, 58.0, 564.0, 412.0);
             pa.rect_filled(g, CornerRadius::same(12), TRACK);
-            pa.rect_stroke(g, CornerRadius::same(12), Stroke::new(1.0, EDGE), StrokeKind::Inside);
+            pa.rect_stroke(g, CornerRadius::same(12), Stroke::new(1.0_f32, EDGE), StrokeKind::Inside);
             let gi = g.shrink2(Vec2::new(10.0, 10.0));
             let gp = pa.with_clip_rect(gi);
             let lnr = (DISP_HI / DISP_LO).ln();
@@ -541,15 +589,15 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             // grid
             for f in [50.0f32, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0] {
                 let x = fx(f);
-                gp.line_segment([Pos2::new(x, gi.top()), Pos2::new(x, gi.bottom())], Stroke::new(1.0, Color32::from_rgb(26, 23, 33)));
+                gp.line_segment([Pos2::new(x, gi.top()), Pos2::new(x, gi.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(26, 23, 33)));
                 let lab = if f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") };
                 gp.text(Pos2::new(x + 3.0, gi.bottom() - 8.0), Align2::LEFT_CENTER, lab, font(9.5), FAINT);
             }
-            gp.line_segment([Pos2::new(gi.left(), zero), Pos2::new(gi.right(), zero)], Stroke::new(1.0, Color32::from_rgb(40, 36, 50)));
+            gp.line_segment([Pos2::new(gi.left(), zero), Pos2::new(gi.right(), zero)], Stroke::new(1.0_f32, Color32::from_rgb(40, 36, 50)));
             for k in 1..=3 {
                 let r = range * k as f32 / 3.0;
                 let y = yr(r);
-                gp.line_segment([Pos2::new(gi.left(), y), Pos2::new(gi.right(), y)], Stroke::new(1.0, Color32::from_rgb(30, 26, 38)));
+                gp.line_segment([Pos2::new(gi.left(), y), Pos2::new(gi.right(), y)], Stroke::new(1.0_f32, Color32::from_rgb(30, 26, 38)));
                 gp.text(Pos2::new(gi.right() - 4.0, y - 7.0), Align2::RIGHT_CENTER, format!("-{r:.0}"), font(9.0), ROSE.gamma_multiply(0.55));
             }
             let xs: Vec<f32> = (0..DISP).map(|i| gi.left() + gi.width() * i as f32 / (DISP - 1) as f32).collect();
@@ -580,11 +628,12 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             let pin: Vec<Pos2> = (0..DISP).map(|i| Pos2::new(xs[i], ydb(st.d_in[i] + tilt(i)))).collect();
             nyashk_common::analyzer::draw_spectrum(&gp, gi, &pin, Color32::from_rgba_unmultiplied(150, 130, 210, 34), Color32::from_rgba_unmultiplied(170, 150, 230, 90));
             let pout: Vec<Pos2> = (0..DISP).map(|i| Pos2::new(xs[i], ydb(st.d_out[i] + tilt(i)))).collect();
-            gp.add(Shape::line(nyashk_common::analyzer::smooth_line(&pout, 3), PathStroke::new(1.3, Color32::from_rgba_unmultiplied(235, 230, 250, 150))));
+            gp.add(Shape::line(nyashk_common::analyzer::smooth_line(&pout, 3), PathStroke::new(1.3_f32, Color32::from_rgba_unmultiplied(235, 230, 250, 150))));
             // the cuts hanging from the top
             let pred: Vec<Pos2> = (0..DISP).map(|i| Pos2::new(xs[i], yr(st.d_red[i]))).collect();
             hang(&gp, gi.top(), &nyashk_common::analyzer::smooth_line(&pred, 2), Color32::from_rgba_unmultiplied(255, 122, 172, 70), ROSE);
-            // band editor curve
+            // band editor curve (hidden with the square button, lower left)
+            let hide = p.ui.read().map(|u| u.hide_bands).unwrap_or(false);
             let curve: Vec<Pos2> = (0..=200)
                 .map(|i| {
                     let x = gi.left() + gi.width() * i as f32 / 200.0;
@@ -592,9 +641,11 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                     Pos2::new(x, ys(db))
                 })
                 .collect();
-            gp.add(Shape::line(curve, PathStroke::new(2.0, ACC.gamma_multiply(0.9))));
+            if !hide {
+                gp.add(Shape::line(curve, PathStroke::new(2.0_f32, ACC.gamma_multiply(0.9))));
+            }
             // selected band's own shape, tinted
-            if (1..=4).contains(&st.sel) {
+            if (1..=4).contains(&st.sel) && !hide {
                 let b = s_now.bands[st.sel - 1];
                 if b.on && b.kind != engine::BandKind::BandReject {
                     let col = BAND_COL[st.sel];
@@ -644,48 +695,103 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                 }
             };
             // draw the selected node last (on top)
-            let order: Vec<usize> = (0..6).filter(|i| *i != st.sel).chain(std::iter::once(st.sel)).collect();
+            // background of the graph: drag a box to select several nodes, click to clear
+            let shift = ui.input(|i| i.modifiers.shift);
+            let auto_listen = p.ui.read().map(|u| u.auto_listen).unwrap_or(false);
+            if !hide {
+                let bgr = ui.interact(gi, egui::Id::new("graph-bg"), Sense::click_and_drag());
+                if bgr.drag_started() {
+                    st.box_start = pointer;
+                }
+                if let (Some(a), Some(b)) = (st.box_start, pointer) {
+                    let r = Rect::from_two_pos(a, b);
+                    gp.rect_filled(r, CornerRadius::same(3), ACC.gamma_multiply(0.08));
+                    gp.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0_f32, ACC.gamma_multiply(0.6)), StrokeKind::Inside);
+                    if bgr.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                        if !shift {
+                            st.multi = [false; 6];
+                        }
+                        let mut first = None;
+                        for i in 0..6 {
+                            if r.contains(node_pos(i)) {
+                                st.multi[i] = true;
+                                first.get_or_insert(i);
+                            }
+                        }
+                        if let Some(f) = first {
+                            st.sel = f;
+                        }
+                        st.box_start = None;
+                    }
+                }
+                if bgr.clicked() && !shift {
+                    st.multi = [false; 6];
+                    st.multi[st.sel] = true;
+                }
+            }
+            let order: Vec<usize> = if hide { Vec::new() } else { (0..6).filter(|i| *i != st.sel).chain(std::iter::once(st.sel)).collect() };
             for &i in &order {
                 let c = node_pos(i);
                 let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), egui::Id::new(("node", i)), Sense::click_and_drag());
                 let is_band = (1..=4).contains(&i);
-                if resp.drag_started() || resp.clicked() {
+                if resp.clicked() {
+                    if shift {
+                        st.multi[i] = !st.multi[i];
+                    } else {
+                        st.multi = [false; 6];
+                        st.multi[i] = true;
+                    }
                     st.sel = i;
                 }
                 if resp.drag_started() {
+                    if !st.multi[i] {
+                        st.multi = [false; 6];
+                        st.multi[i] = true;
+                    }
+                    st.sel = i;
                     let q_mode = ctrl && is_band;
                     st.node_drag = Some((i, q_mode));
-                    if q_mode {
-                        begin(setter, &p.bands[i - 1].q);
-                    } else {
-                        begin(setter, freq_p(i));
-                        if is_band {
-                            begin(setter, &p.bands[i - 1].sens);
+                    // remember where every selected node started: they all move together
+                    let mut start = [(0.0f32, 0.0f32); 6];
+                    for j in 0..6 {
+                        start[j] = (freq_p(j).value(), if (1..=4).contains(&j) { p.bands[j - 1].sens.value() } else { 0.0 });
+                    }
+                    st.drag_from = pointer.map(|q| (q, start, p.bands.iter().map(|b| b.q.unmodulated_normalized_value()).collect::<Vec<_>>()));
+                    for j in (0..6).filter(|j| st.multi[*j]) {
+                        if q_mode {
+                            if (1..=4).contains(&j) {
+                                begin(setter, &p.bands[j - 1].q);
+                            }
+                        } else {
+                            begin(setter, freq_p(j));
+                            if (1..=4).contains(&j) {
+                                begin(setter, &p.bands[j - 1].sens);
+                            }
                         }
                     }
-                    if alt {
+                    if alt || auto_listen {
                         st.alt_listen = true;
                         sh.band_listen.store(i as i32, Ordering::Relaxed);
                     }
                 }
                 if resp.dragged() {
-                    if let (Some((di, q_mode)), Some(q)) = (st.node_drag, pointer) {
+                    if let (Some((di, q_mode)), Some(q), Some((q0, start, qs))) = (st.node_drag, pointer, st.drag_from.as_ref()) {
                         if di == i {
-                            let fine = if ui.input(|x| x.modifiers.shift) { 0.2 } else { 1.0 };
-                            if q_mode {
-                                let qp = &p.bands[i - 1].q;
-                                setter.set_parameter_normalized(qp, (qp.unmodulated_normalized_value() - resp.drag_delta().y / 300.0 * fine).clamp(0.0, 1.0));
-                            } else if fine < 1.0 {
-                                let fp = freq_p(i);
-                                setter.set_parameter(fp, (fp.value() * 2f32.powf(resp.drag_delta().x / gi.width() * 10.0 * fine)).clamp(20.0, 20000.0));
-                                if is_band && p.bands[i - 1].kind.value() != PKind::BandReject {
-                                    let sp = &p.bands[i - 1].sens;
-                                    setter.set_parameter(sp, (sp.value() - resp.drag_delta().y / sens_span * 18.0 * fine).clamp(-18.0, 18.0));
+                            let fine = if shift { 0.2 } else { 1.0 };
+                            let d = (q - *q0) * fine;
+                            for j in (0..6).filter(|j| st.multi[*j]) {
+                                let jb = (1..=4).contains(&j);
+                                if q_mode {
+                                    if jb {
+                                        set_raw(setter, &p.bands[j - 1].q, (qs[j - 1] - d.y / 300.0).clamp(0.0, 1.0));
+                                    }
+                                    continue;
                                 }
-                            } else {
-                                setter.set_parameter(freq_p(i), xf(q.x.clamp(gi.left(), gi.right())).clamp(20.0, 20000.0));
-                                if is_band && p.bands[i - 1].kind.value() != PKind::BandReject {
-                                    setter.set_parameter(&p.bands[i - 1].sens, (sy(q.y) * 10.0).round() / 10.0);
+                                let oct = d.x / gi.width() * (DISP_HI / DISP_LO).log2();
+                                setter.set_parameter(freq_p(j), (start[j].0 * 2f32.powf(oct)).clamp(20.0, 20000.0));
+                                if jb && p.bands[j - 1].kind.value() != PKind::BandReject {
+                                    let v = (start[j].1 - d.y / sens_span * 18.0).clamp(-18.0, 18.0);
+                                    setter.set_parameter(&p.bands[j - 1].sens, (v * 10.0).round() / 10.0);
                                 }
                             }
                         }
@@ -694,25 +800,35 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                 if resp.drag_stopped() {
                     if let Some((di, q_mode)) = st.node_drag {
                         if di == i {
-                            if q_mode {
-                                setter.end_set_parameter(&p.bands[i - 1].q);
-                            } else {
-                                setter.end_set_parameter(freq_p(i));
-                                if is_band {
-                                    setter.end_set_parameter(&p.bands[i - 1].sens);
+                            for j in (0..6).filter(|j| st.multi[*j]) {
+                                if q_mode {
+                                    if (1..=4).contains(&j) {
+                                        setter.end_set_parameter(&p.bands[j - 1].q);
+                                    }
+                                } else {
+                                    setter.end_set_parameter(freq_p(j));
+                                    if (1..=4).contains(&j) {
+                                        setter.end_set_parameter(&p.bands[j - 1].sens);
+                                    }
                                 }
                             }
                         }
                     }
                     st.node_drag = None;
+                    st.drag_from = None;
                 }
                 if resp.double_clicked() {
                     let op = on_p(i);
                     set_once(setter, op, !op.value());
                 }
                 if resp.secondary_clicked() {
+                    if !st.multi[i] {
+                        st.multi = [false; 6];
+                        st.multi[i] = true;
+                    }
                     st.sel = i;
-                    st.popup = Some((if is_band { Popup::BandType(i) } else { Popup::Slope(i) }, c + Vec2::new(10.0, 10.0)));
+                    let many = st.multi.iter().filter(|m| **m).count() > 1;
+                    st.popup = Some((if many { Popup::Selection } else if is_band { Popup::BandType(i) } else { Popup::Slope(i) }, c + Vec2::new(10.0, 10.0)));
                 }
                 if resp.hovered() {
                     let sc = ui.input(|x| x.smooth_scroll_delta.y);
@@ -728,20 +844,20 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                 // looks
                 let col = BAND_COL[i];
                 let on = on_p(i).value();
-                let selected = st.sel == i;
+                let selected = st.sel == i || st.multi[i];
                 let hot = resp.hovered() || resp.dragged();
                 if selected || hot {
                     gp.circle_filled(c, 15.0, col.gamma_multiply(0.14));
                 }
                 if listen_now == i as i32 {
-                    gp.circle_stroke(c, 17.0, Stroke::new(1.5, MINT));
+                    gp.circle_stroke(c, 17.0, Stroke::new(1.5_f32, MINT));
                 }
                 if on {
                     gp.circle_filled(c, 8.0, col);
-                    gp.circle_stroke(c, 8.0, Stroke::new(1.5, if selected { TXT } else { col.gamma_multiply(0.6) }));
+                    gp.circle_stroke(c, 8.0, Stroke::new(1.5_f32, if selected { TXT } else { col.gamma_multiply(0.6) }));
                 } else {
                     gp.circle_filled(c, 8.0, TRACK);
-                    gp.circle_stroke(c, 8.0, Stroke::new(1.8, col.gamma_multiply(0.8)));
+                    gp.circle_stroke(c, 8.0, Stroke::new(1.8_f32, col.gamma_multiply(0.8)));
                 }
                 let lab = match i {
                     0 => "L",
@@ -772,13 +888,28 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                     let cut = Shared::get(&sh.d_red[di]);
                     let fs_txt = if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") };
                     let t = if lvl > -140.0 { format!("{fs_txt} · {lvl:.1} dBFS · cut -{cut:.1} dB") } else { fs_txt };
-                    gp.line_segment([Pos2::new(q.x, gi.top()), Pos2::new(q.x, gi.bottom())], Stroke::new(1.0, Color32::from_white_alpha(14)));
+                    gp.line_segment([Pos2::new(q.x, gi.top()), Pos2::new(q.x, gi.bottom())], Stroke::new(1.0_f32, Color32::from_white_alpha(14)));
                     let right = q.x > gi.center().x;
                     let tp = Pos2::new(if right { q.x - 6.0 } else { q.x + 6.0 }, gi.bottom() - 24.0);
                     let al = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
                     let tr = gp.text(tp, al, &t, font(10.5), TXT);
                     gp.rect_filled(tr.expand2(Vec2::new(5.0, 3.0)), CornerRadius::same(5), Color32::from_rgba_unmultiplied(16, 14, 21, 220));
                     gp.text(tp, al, t, font(10.5), TXT);
+                }
+            }
+            {
+                let hb = Rect::from_min_size(Pos2::new(gi.left() + 4.0, gi.bottom() - 40.0), Vec2::new(18.0, 18.0));
+                let hr = ui.interact(hb, egui::Id::new("hidebands"), Sense::click()).on_hover_text(if hide { "Show the band controls" } else { "Hide the band controls" });
+                let col = if hr.hovered() { TXT } else { DIM };
+                if hide {
+                    gp.rect_stroke(hb.shrink(3.0), CornerRadius::same(2), Stroke::new(1.4_f32, col), StrokeKind::Inside);
+                } else {
+                    gp.rect_filled(hb.shrink(3.0), CornerRadius::same(2), col);
+                }
+                if hr.clicked() {
+                    if let Ok(mut u) = p.ui.write() {
+                        u.hide_bands = !hide;
+                    }
                 }
             }
             let mrt = format!("max -{:.1} dB", st.peak_red);
@@ -803,7 +934,7 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                 let col = BAND_COL[i];
                 pa.rect_filled(tr, CornerRadius::same(7), if selected { PANEL_HI } else if resp.hovered() { Color32::from_white_alpha(8) } else { TRACK });
                 if selected {
-                    pa.rect_stroke(tr, CornerRadius::same(7), Stroke::new(1.0, col.gamma_multiply(0.7)), StrokeKind::Inside);
+                    pa.rect_stroke(tr, CornerRadius::same(7), Stroke::new(1.0_f32, col.gamma_multiply(0.7)), StrokeKind::Inside);
                 }
                 let on = on_p(i).value();
                 pa.circle_filled(tr.left_center() + Vec2::new(12.0, 0.0), 4.0, if on { col } else { FAINT });
@@ -848,7 +979,7 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                     let selk = *kind == cur;
                     pa.rect_filled(r, CornerRadius::same(6), if selk { PANEL_HI } else if resp.hovered() { Color32::from_white_alpha(8) } else { TRACK });
                     if selk {
-                        pa.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, col.gamma_multiply(0.7)), StrokeKind::Inside);
+                        pa.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0_f32, col.gamma_multiply(0.7)), StrokeKind::Inside);
                     }
                     type_icon(ui, r.shrink2(Vec2::new(5.0, 6.0)), *kind, if selk { col } else { DIM });
                     if resp.clicked() {
@@ -894,10 +1025,29 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             let op = rect(824.0, 244.0, 220.0, 226.0);
             panel(ui, op, "OUTPUT");
             knob(ui, setter, &p.mix, at(884.0, 318.0), 26.0, "mix", ACC, false, "MIX", &mut st.edit);
+            if ui.ctx().dragged_id() == Some(egui::Id::new("mix")) {
+                // while mixing: the deepest cut you really get at this mix
+                let r = Rect::from_center_size(at(884.0, 262.0), Vec2::new(96.0, 20.0));
+                pa.rect_filled(r, CornerRadius::same(6), PANEL_HI);
+                pa.text(r.center(), Align2::CENTER_CENTER, format!("max -{:.1} dB", Shared::get(&sh.max_red)), bold(10.5), ROSE);
+            }
             knob(ui, setter, &p.trim, at(984.0, 318.0), 26.0, "trim", ACC, true, "TRIM", &mut st.edit);
             let dl = p.delta.value();
-            if pill(ui, rect(840.0, 378.0, 90.0, 28.0), "DELTA", dl, "delta", MINT, "Delta: hear what is taken away").clicked() {
+            let dresp = pill(ui, rect(840.0, 378.0, 90.0, 28.0), "DELTA", dl, "delta", MINT, "Delta: hear what is taken away · right-click = lock it across presets");
+            if dresp.clicked() {
                 set_once(setter, &p.delta, !dl);
+            }
+            if dresp.secondary_clicked() {
+                if let Ok(mut u) = p.ui.write() {
+                    u.delta_lock = !u.delta_lock;
+                }
+            }
+            if keep_d {
+                // a small padlock
+                let c = Pos2::new(dresp.rect.right() - 11.0, dresp.rect.center().y + 1.0);
+                pa.rect_filled(Rect::from_center_size(c + Vec2::new(0.0, 2.0), Vec2::new(8.0, 6.0)), CornerRadius::same(1), MINT);
+                let arc: Vec<Pos2> = (0..=10).map(|k| c + Vec2::new(0.0, -1.0) + Vec2::angled(std::f32::consts::PI * (1.0 + k as f32 / 10.0)) * 2.8).collect();
+                pa.add(Shape::line(arc, PathStroke::new(1.4_f32, MINT)));
             }
             let sc = p.sidechain.value();
             let has_sc = sh.has_sc.load(Ordering::Relaxed);
@@ -938,15 +1088,11 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             let offr = rect(892.0, 597.0, 138.0, 22.0);
             let offresp = ui.interact(offr, egui::Id::new("offq"), Sense::click()).on_hover_text("Offline (bounce) quality: overrides the real-time quality when the host renders offline");
             pa.rect_filled(offr, CornerRadius::same(6), if offresp.hovered() { PANEL_HI } else { TRACK });
-            pa.text(offr.center(), Align2::CENTER_CENTER, p.offline.to_string(), font(10.0), TXT);
+            let g_off = crate::params::GLOBAL_OFFLINE.load(Ordering::Relaxed);
+            let off_txt = if g_off >= 0 { format!("{} (all)", ["Same as real-time", "Eco 1x", "High 2x", "Ultra 4x"][g_off as usize]) } else { p.offline.to_string() };
+            pa.text(offr.center(), Align2::CENTER_CENTER, off_txt, font(10.0), TXT);
             if offresp.clicked() {
-                let next = match p.offline.value() {
-                    POffline::Same => POffline::Eco,
-                    POffline::Eco => POffline::High,
-                    POffline::High => POffline::Ultra,
-                    POffline::Ultra => POffline::Same,
-                };
-                set_once(setter, &p.offline, next);
+                st.popup = Some((Popup::Offline, offr.left_top() - Vec2::new(60.0, 160.0)));
             }
 
             // toast
@@ -961,7 +1107,7 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             // load from the arrows
             if let Some(n) = load_name {
                 if let Some(s) = load(&n) {
-                    presets::apply(setter, p, &s, keep_q);
+                    presets::apply_keep(setter, p, &s, keep_q, keep_d);
                     if let Ok(mut u) = p.ui.write() {
                         u.preset = n;
                     }
@@ -972,73 +1118,131 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
             if let Some((kind, pos)) = st.popup {
                 let mut close = false;
                 let area = egui::Area::new(egui::Id::new("popup")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-                    egui::Frame::NONE.fill(PANEL).stroke(Stroke::new(1.0, EDGE)).corner_radius(CornerRadius::same(10)).inner_margin(10.0).show(ui, |ui| {
+                    egui::Frame::NONE.fill(PANEL).stroke(Stroke::new(1.0_f32, EDGE)).corner_radius(CornerRadius::same(10)).inner_margin(10.0).show(ui, |ui| {
                         ui.style_mut().spacing.item_spacing = Vec2::new(6.0, 4.0);
                         match kind {
                             Popup::Preset => {
-                                ui.set_width(260.0);
-                                ui.add(egui::TextEdit::singleline(&mut st.search).hint_text("Search name or tag").font(font(12.0)));
+                                ui.set_width(290.0);
+                                ui.add(egui::TextEdit::singleline(&mut st.search).hint_text("Search name, tag or folder").font(font(12.0)));
                                 let q = st.search.to_lowercase();
-                                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                                // the list as shown (for the arrow keys)
+                                let mut shown: Vec<(String, String)> = Vec::new(); // (full id, label)
+                                for f in FACTORY {
+                                    if q.is_empty() || f.name.to_lowercase().contains(&q) || f.tag.contains(&q) {
+                                        shown.push((f.name.to_string(), f.name.to_string()));
+                                    }
+                                }
+                                for (n, tags) in &st.user {
+                                    if q.is_empty() || n.to_lowercase().contains(&q) || tags.iter().any(|t| t.contains(&q)) {
+                                        shown.push((format!("User: {n}"), n.clone()));
+                                    }
+                                }
+                                let mut pick: Option<String> = None;
+                                let (up, down) = (key_up, key_down);
+                                if (up || down) && !shown.is_empty() {
+                                    let cur = shown.iter().position(|(id, _)| *id == pname);
+                                    let next = match (cur, down) {
+                                        (Some(c), true) => (c + 1).min(shown.len() - 1),
+                                        (Some(c), false) => c.saturating_sub(1),
+                                        (None, _) => 0,
+                                    };
+                                    pick = Some(shown[next].0.clone());
+                                }
+                                let mut del = None;
+                                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                    let mut header_user = false;
                                     ui.label(egui::RichText::new("FACTORY").font(bold(9.5)).color(FAINT));
-                                    for f in FACTORY {
-                                        if !q.is_empty() && !f.name.to_lowercase().contains(&q) && !f.tag.contains(&q) {
-                                            continue;
-                                        }
-                                        let sel = pname == f.name;
-                                        if ui.selectable_label(sel, egui::RichText::new(f.name).font(font(12.0))).clicked() {
-                                            presets::apply(setter, p, &presets::factory_snap(p, f), keep_q);
-                                            if let Ok(mut u) = p.ui.write() {
-                                                u.preset = f.name.to_string();
-                                            }
-                                            close = true;
-                                        }
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.label(egui::RichText::new("USER").font(bold(9.5)).color(FAINT));
-                                    if st.user.is_empty() {
-                                        ui.label(egui::RichText::new("(none yet - press SAVE)").font(font(11.0)).color(FAINT));
-                                    }
-                                    let mut del = None;
-                                    for n in st.user.clone() {
-                                        if !q.is_empty() && !n.to_lowercase().contains(&q) {
-                                            continue;
+                                    for (id, label) in &shown {
+                                        let user = id.starts_with("User: ");
+                                        if user && !header_user {
+                                            header_user = true;
+                                            ui.add_space(4.0);
+                                            ui.label(egui::RichText::new("USER").font(bold(9.5)).color(FAINT));
                                         }
                                         ui.horizontal(|ui| {
-                                            let full = format!("User: {n}");
-                                            if ui.selectable_label(pname == full, egui::RichText::new(&n).font(font(12.0))).clicked() {
-                                                if let Some(s) = presets::user_load(&n) {
-                                                    presets::apply(setter, p, &s, keep_q);
-                                                    if let Ok(mut u) = p.ui.write() {
-                                                        u.preset = full.clone();
+                                            let r = ui.selectable_label(pname == *id, egui::RichText::new(label).font(font(12.0)));
+                                            if pname == *id && (up || down) {
+                                                r.scroll_to_me(None);
+                                            }
+                                            if r.clicked() {
+                                                pick = Some(id.clone());
+                                            }
+                                            if user {
+                                                if let Some((_, tags)) = st.user.iter().find(|(n, _)| *n == *label) {
+                                                    if !tags.is_empty() {
+                                                        ui.label(egui::RichText::new(tags.join(", ")).font(font(9.5)).color(FAINT));
                                                     }
                                                 }
-                                                close = true;
-                                            }
-                                            if ui.small_button("✕").on_hover_text("Delete").clicked() {
-                                                del = Some(n.clone());
+                                                if ui.small_button("✕").on_hover_text("Delete").clicked() {
+                                                    del = Some(label.clone());
+                                                }
                                             }
                                         });
                                     }
-                                    if let Some(n) = del {
-                                        presets::user_delete(&n);
-                                        st.user = presets::user_list();
+                                    if !header_user && st.user.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(egui::RichText::new("USER").font(bold(9.5)).color(FAINT));
+                                        ui.label(egui::RichText::new("(none yet - press SAVE)").font(font(11.0)).color(FAINT));
                                     }
                                 });
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new(format!("Folder: {}", presets::user_dir().display())).font(font(9.5)).color(FAINT));
+                                if let Some(n) = del {
+                                    presets::user_delete(&n);
+                                    st.user = presets::user_list().into_iter().map(|u| (u.name, u.tags)).collect();
+                                }
+                                if let Some(id) = pick {
+                                    if let Some(s) = load(&id) {
+                                        presets::apply_keep(setter, p, &s, keep_q, keep_d);
+                                        if let Ok(mut u) = p.ui.write() {
+                                            u.preset = id;
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    if ui.button("OK").clicked() {
+                                        st.browse_orig = None;
+                                        close = true;
+                                    }
+                                    if ui.button("Cancel").on_hover_text("Back to the settings you had before browsing").clicked() {
+                                        if let Some((s, n)) = st.browse_orig.take() {
+                                            presets::apply(setter, p, &s, false);
+                                            if let Ok(mut u) = p.ui.write() {
+                                                u.preset = n;
+                                            }
+                                        }
+                                        close = true;
+                                    }
+                                    if ui.button("Set as default").on_hover_text("New ResoSilk instances start with the current settings").clicked() {
+                                        st.toast = Some(match presets::save_default(&presets::snapshot(p)) {
+                                            Ok(()) => ("Saved as default".into(), now),
+                                            Err(e) => (format!("Not saved: {e}"), now),
+                                        });
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Open folder").on_hover_text("Import, back up or organise presets: drop .json files (or folders of them) here").clicked() {
+                                        presets::open_folder();
+                                    }
+                                    if presets::default_path().exists() && ui.button("Reset default").on_hover_text("New instances start with the factory default again").clicked() {
+                                        presets::clear_default();
+                                        st.toast = Some(("Default reset".into(), now));
+                                    }
+                                });
+                                ui.label(egui::RichText::new("↑ ↓ step through · Esc / OK closes").font(font(9.5)).color(FAINT));
                             }
                             Popup::Save => {
-                                ui.set_width(240.0);
-                                ui.label(egui::RichText::new("Save preset as").font(bold(11.0)));
-                                let te = ui.add(egui::TextEdit::singleline(&mut st.save_name).font(font(12.0)));
-                                te.request_focus();
+                                ui.set_width(260.0);
+                                ui.label(egui::RichText::new("Save preset as  (Folder/Name for a folder)").font(bold(11.0)));
+                                let te = ui.add(egui::TextEdit::singleline(&mut st.save_name).hint_text("Name").font(font(12.0)));
+                                if !st.save_name.is_empty() || ui.memory(|m| m.focused().is_none()) {
+                                    // keep focus on the name until the user moves on
+                                }
+                                ui.add(egui::TextEdit::singleline(&mut st.save_tags).hint_text("Tags, comma separated").font(font(12.0)));
                                 ui.horizontal(|ui| {
                                     let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                     if ui.button("Save").clicked() || enter {
-                                        let name = st.save_name.trim().to_string();
-                                        match presets::user_save(&name, &presets::snapshot(p)) {
-                                            Ok(()) => {
+                                        match presets::user_save(&st.save_name, &st.save_tags, &presets::snapshot(p)) {
+                                            Ok(name) => {
                                                 if let Ok(mut u) = p.ui.write() {
                                                     u.preset = format!("User: {name}");
                                                 }
@@ -1093,7 +1297,91 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                                     }
                                 });
                                 ui.add_space(6.0);
+                                ui.label(egui::RichText::new("BAND LISTEN").font(bold(9.5)).color(FAINT));
+                                let (mut al, mut ld, mut tt) = p.ui.read().map(|u| (u.auto_listen, u.listen_dry, !u.no_tooltips)).unwrap_or((false, false, true));
+                                if ui.checkbox(&mut al, "Auto band listen while dragging a node").changed() {
+                                    if let Ok(mut u) = p.ui.write() {
+                                        u.auto_listen = al;
+                                    }
+                                }
+                                if ui.checkbox(&mut ld, "Use the dry signal for band listen").changed() {
+                                    if let Ok(mut u) = p.ui.write() {
+                                        u.listen_dry = ld;
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                if ui.checkbox(&mut tt, "Tooltips").changed() {
+                                    if let Ok(mut u) = p.ui.write() {
+                                        u.no_tooltips = !tt;
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.collapsing(egui::RichText::new("Shortcuts").font(bold(10.0)), |ui| {
+                                    for l in [
+                                        "Node: drag = freq + sens · Ctrl/Cmd-drag = Q",
+                                        "Wheel = Q · Ctrl/Cmd-wheel = band balance",
+                                        "Shift = fine · double-click = on / off",
+                                        "Alt-drag = listen · right-click = menu",
+                                        "Shift-click / drag a box = select several",
+                                        "Knob: double-click = default, right-click = type",
+                                        "Right-click DELTA = lock it across presets",
+                                    ] {
+                                        ui.label(egui::RichText::new(l).font(font(10.5)));
+                                    }
+                                });
+                                ui.add_space(4.0);
                                 ui.label(egui::RichText::new("Input trim is a hidden parameter: automate it from the host.").font(font(10.0)).color(FAINT));
+                            }
+                            Popup::Selection => {
+                                let sel: Vec<usize> = (0..6).filter(|j| st.multi[*j]).collect();
+                                ui.label(egui::RichText::new(format!("{} SELECTED", sel.len())).font(bold(9.5)).color(FAINT));
+                                if ui.selectable_label(false, "Enable all").clicked() {
+                                    for &j in &sel {
+                                        set_once(setter, on_p(j), true);
+                                    }
+                                    close = true;
+                                }
+                                if ui.selectable_label(false, "Disable all").clicked() {
+                                    for &j in &sel {
+                                        set_once(setter, on_p(j), false);
+                                    }
+                                    close = true;
+                                }
+                                if ui.selectable_label(false, "Reset sensitivity").clicked() {
+                                    for &j in sel.iter().filter(|j| (1..=4).contains(*j)) {
+                                        set_once(setter, &p.bands[j - 1].sens, 0.0);
+                                    }
+                                    close = true;
+                                }
+                                ui.separator();
+                                for kind in PKind::ALL {
+                                    if ui.selectable_label(false, format!("Make bands {}", kind.label().to_lowercase())).clicked() {
+                                        for &j in sel.iter().filter(|j| (1..=4).contains(*j)) {
+                                            set_once(setter, &p.bands[j - 1].kind, kind);
+                                        }
+                                        close = true;
+                                    }
+                                }
+                            }
+                            Popup::Offline => {
+                                ui.label(egui::RichText::new("OFFLINE (BOUNCE) QUALITY").font(bold(9.5)).color(FAINT));
+                                let g = crate::params::GLOBAL_OFFLINE.load(Ordering::Relaxed);
+                                for (k, q) in [POffline::Same, POffline::Eco, POffline::High, POffline::Ultra].iter().enumerate() {
+                                    let cur = if g >= 0 { g as usize == k } else { p.offline.value() == *q };
+                                    let label = ["Same as real-time", "Eco · 1x", "High · 2x", "Ultra · 4x"][k];
+                                    if ui.selectable_label(cur, label).clicked() {
+                                        set_once(setter, &p.offline, *q);
+                                        if g >= 0 {
+                                            crate::params::GLOBAL_OFFLINE.store(k as i32, Ordering::Relaxed);
+                                        }
+                                        close = true;
+                                    }
+                                }
+                                ui.separator();
+                                let mut all = g >= 0;
+                                if ui.checkbox(&mut all, "Copy to all instances").on_hover_text("Every ResoSilk in this session bounces with this quality").changed() {
+                                    crate::params::GLOBAL_OFFLINE.store(if all { p.offline.value() as i32 } else { -1 }, Ordering::Relaxed);
+                                }
                             }
                             Popup::BandType(i) => {
                                 let b = &p.bands[i - 1];
@@ -1131,11 +1419,10 @@ pub fn create(params: Arc<SilkParams>, shared: Arc<Shared>) -> Option<Box<dyn Ed
                 });
                 // click outside closes
                 let clicked_out = ctx.input(|i| i.pointer.any_pressed()) && pointer.map(|q| !area.response.rect.contains(q)).unwrap_or(false);
-                let just_opened = ctx.input(|i| i.pointer.any_pressed()) && matches!(kind, Popup::Preset | Popup::Settings | Popup::Save) && pointer.map(|q| gr.contains(q) || nr.contains(q) || rect(586.0, 13.0, 52.0, 30.0).contains(q)).unwrap_or(false);
-                if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (clicked_out && !just_opened && !matches!(kind, Popup::BandType(_) | Popup::Slope(_)) ) {
+                let just_opened = popup_at_start != st.popup;
+                if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (clicked_out && !just_opened) {
                     st.popup = None;
-                } else if clicked_out && matches!(kind, Popup::BandType(_) | Popup::Slope(_)) && !ui.input(|i| i.pointer.secondary_pressed()) {
-                    st.popup = None;
+                    st.browse_orig = None;
                 }
             }
         });

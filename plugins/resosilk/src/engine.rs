@@ -112,6 +112,8 @@ pub struct Settings {
     pub sc_listen: bool,
     /// 0 = low cut, 1..=4 = bands, 5 = high cut
     pub band_listen: Option<usize>,
+    /// band listen plays the band's region of the dry signal instead of what it takes away
+    pub listen_dry: bool,
     pub resolution: Resolution,
     /// 1, 2 or 4
     pub oversample: usize,
@@ -142,6 +144,7 @@ impl Default for Settings {
             sidechain: false,
             sc_listen: false,
             band_listen: None,
+            listen_dry: false,
             resolution: Resolution::High,
             oversample: 1,
             window: Window::Normal,
@@ -303,6 +306,11 @@ pub struct Engine {
     redsm: Vec<f32>,
     prefix: Vec<f64>,
     rs: [Vec<f32>; 2],
+    /// last frame's fine spectrum (transient detection of soft mode)
+    prev_fine: [Vec<f32>; 2],
+    pub m_transient: f32,
+    trans_hold: [f32; 2],
+    trans_age: [usize; 2],
     gain: Vec<f32>,
     // per-bin tables
     sens: Vec<f32>,
@@ -388,6 +396,10 @@ impl Engine {
             redsm: z(nb),
             prefix: vec![0.0; nb + 1],
             rs: [z(nb), z(nb)],
+            prev_fine: [vec![-200.0; nb], vec![-200.0; nb]],
+            m_transient: 0.0,
+            trans_hold: [0.0; 2],
+            trans_age: [0; 2],
             gain: z(nb),
             sens: z(nb),
             weight: z(nb),
@@ -496,6 +508,9 @@ impl Engine {
         }
         self.dpos = 0;
         self.hc = 0;
+        for c in 0..2 {
+            self.prev_fine[c].iter_mut().for_each(|v| *v = -200.0);
+        }
         self.f_bypass.v = if self.s.bypass { 1.0 } else { 0.0 };
         self.f_delta.v = if self.s.delta { 1.0 } else { 0.0 };
     }
@@ -591,6 +606,10 @@ impl Engine {
             return scd;
         }
         if self.s.band_listen.is_some() {
+            if self.s.listen_dry {
+                // the band's region of the dry signal
+                return wet;
+            }
             // only what this band takes away
             return [dry[0] - wet[0], dry[1] - wet[1]];
         }
@@ -656,6 +675,7 @@ impl Engine {
         let link = if self.ch == 2 { s.link.clamp(0.0, 1.0) } else { 0.0 };
         let min_half_gain = 1.5 * (self.m / n) as f32;
         let mut max_red = 0.0f32;
+        let listen_dry = s.listen_dry && s.band_listen.is_some();
         let frame_rate = self.fs / hop as f32;
         let every = ((frame_rate / 60.0).ceil() as usize).max(1);
         self.dcount += 1;
@@ -680,6 +700,35 @@ impl Engine {
             }
             // envelope: dB-domain smoothing ignores the peaks
             smooth_log(&self.fine[..nb], &mut self.env[..nb], &mut self.prefix, w_env, 2.0);
+            // transient detection: a broadband onset makes many bins jump at once (soft mode
+            // then lets it through; a lone resonance appearing is not a transient)
+            let (k_lo, k_hi) = (((60.0 / df) as usize).max(1), ((12000.0 / df) as usize).min(nb - 1));
+            let step = 2.0 * (hop as f32 / (0.005 * self.fs)).clamp(0.25, 4.0);
+            let mut rising = 0usize;
+            for k in k_lo..k_hi {
+                let f = self.fine[k].max(-100.0);
+                if f - self.prev_fine[c][k] > step {
+                    rising += 1;
+                }
+                self.prev_fine[c][k] = f;
+            }
+            let frac = rising as f32 / (k_hi - k_lo).max(1) as f32;
+            let now = if hard { 0.0 } else { ((frac - 0.12) / 0.3).clamp(0.0, 1.0) };
+            // hold it for one window: every window that contains the onset must spare it
+            // (held at full strength for one window length, then fading over half a window)
+            if now >= self.trans_hold[c] {
+                self.trans_hold[c] = now;
+                self.trans_age[c] = 0;
+            } else {
+                self.trans_age[c] += hop;
+                if self.trans_age[c] > n {
+                    self.trans_hold[c] = (self.trans_hold[c] - 2.0 * hop as f32 / n as f32).max(0.0);
+                }
+            }
+            let trans = self.trans_hold[c];
+            if c == 0 {
+                self.m_transient = trans;
+            }
             // second pass: a rounder envelope that does not dip into the notches
             self.red[..nb].copy_from_slice(&self.env[..nb]);
             smooth_log(&self.red[..nb], &mut self.env[..nb], &mut self.prefix, w_env, 2.0);
@@ -710,8 +759,12 @@ impl Engine {
             for k in 0..nb {
                 let b = self.bal[k];
                 let fac = if self.ch == 2 { (1.0 + ch_sign * b).min(1.0).max(0.0) } else { 1.0 };
-                let target = self.redsm[k] * self.weight[k] * fac;
+                let mut target = self.redsm[k] * self.weight[k] * fac;
                 let r = &mut self.rs[c][k];
+                if target > *r {
+                    // soft: on an onset new cuts hold back, so the transient passes
+                    target = *r + (target - *r) * (1.0 - trans);
+                }
                 let coef = if target > *r { self.ca[k] } else { self.cr[k] };
                 *r = target + (*r - target) * coef;
                 if *r < 1e-6 {
@@ -727,7 +780,11 @@ impl Engine {
             smooth_log(&self.red[..nb], &mut self.redsm[..nb], &mut self.prefix, 0.0, min_half_gain);
             for k in 0..nb {
                 self.gain[k] = 10f32.powf(-self.redsm[k] / 20.0);
-                self.spec[c][k] *= self.gain[k];
+                if listen_dry {
+                    self.spec[c][k] *= self.listen[k];
+                } else {
+                    self.spec[c][k] *= self.gain[k];
+                }
                 // what the listener really gets: wet and dry are mixed as amplitudes
                 let a = -20.0 * (s.mix * self.gain[k] + (1.0 - s.mix)).max(1e-6).log10();
                 self.appl[k] = if c == 0 { a } else { self.appl[k].max(a) };

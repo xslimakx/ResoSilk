@@ -30,6 +30,7 @@ pub struct Shared {
     /// band listen: -1 none, 0 low cut, 1..4 bands, 5 high cut
     pub band_listen: AtomicI32,
     pub sc_listen: AtomicBool,
+    pub listen_dry: AtomicBool,
     pub in_peak: AtomicU32,
     pub out_peak: AtomicU32,
 }
@@ -49,6 +50,7 @@ impl Shared {
             has_sc: AtomicBool::new(false),
             band_listen: AtomicI32::new(-1),
             sc_listen: AtomicBool::new(false),
+            listen_dry: AtomicBool::new(false),
             in_peak: f(0.0),
             out_peak: f(0.0),
         }
@@ -82,6 +84,7 @@ impl ResoSilk {
         let bl = self.shared.band_listen.load(Ordering::Relaxed);
         s.band_listen = if (0..=5).contains(&bl) { Some(bl as usize) } else { None };
         s.sc_listen = self.shared.sc_listen.load(Ordering::Relaxed);
+        s.listen_dry = self.shared.listen_dry.load(Ordering::Relaxed);
         s
     }
 }

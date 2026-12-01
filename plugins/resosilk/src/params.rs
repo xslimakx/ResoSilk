@@ -254,6 +254,21 @@ pub struct UiState {
     /// draw the spectrum tilted 4.5 dB/oct (off = true dBFS levels)
     #[serde(default)]
     pub tilt: bool,
+    #[serde(default)]
+    pub delta_lock: bool,
+    #[serde(default)]
+    pub hide_bands: bool,
+    /// the user default has been applied (or a saved state was loaded)
+    #[serde(default)]
+    pub initialized: bool,
+    /// listen to a band automatically while dragging its node
+    #[serde(default)]
+    pub auto_listen: bool,
+    /// band listen plays the dry signal of the band's region instead of what it removes
+    #[serde(default)]
+    pub listen_dry: bool,
+    #[serde(default)]
+    pub no_tooltips: bool,
 }
 
 #[derive(Params)]
@@ -313,6 +328,9 @@ pub struct SilkParams {
     #[nested(array, group = "Band")]
     pub bands: [BandParams; 4],
 }
+
+/// bounce quality shared by all instances (-1 = each instance uses its own)
+pub static GLOBAL_OFFLINE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 pub const W: u32 = 1060;
 pub const H: u32 = 640;
@@ -374,7 +392,16 @@ impl SilkParams {
             },
         );
         if offline {
-            match self.offline.value() {
+            // "copy to all instances" sets one bounce quality for every ResoSilk in the session
+            let g = GLOBAL_OFFLINE.load(std::sync::atomic::Ordering::Relaxed);
+            let q = match g {
+                0 => POffline::Same,
+                1 => POffline::Eco,
+                2 => POffline::High,
+                3 => POffline::Ultra,
+                _ => self.offline.value(),
+            };
+            match q {
                 POffline::Same => {}
                 POffline::Eco => (res, os) = (Resolution::Eco, 1),
                 POffline::High => (res, os) = (Resolution::High, 2),
@@ -399,6 +426,7 @@ impl SilkParams {
             sidechain: self.sidechain.value(),
             sc_listen: false,
             band_listen: None,
+            listen_dry: false,
             resolution: res,
             oversample: os,
             window: match self.window.value() {

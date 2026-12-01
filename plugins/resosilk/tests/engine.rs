@@ -341,3 +341,59 @@ fn spectrum_shows_real_level_and_frequency() {
         assert!(cents.abs() < 40.0, "{f} Hz shown at {fshown:.1}");
     }
 }
+
+/// Soft mode lets transients through: the attack of a ringing drum hit (broadband burst plus
+/// a resonant ring) is cut less than its ring; hard mode cuts the attack much like the ring.
+#[test]
+fn soft_mode_keeps_transients() {
+    let len = 120000;
+    let f = 2500.0f32;
+    let bed = signal(len, 61, &[], 0.03);
+    let mut r = Rng(5);
+    let x: Vec<f32> = (0..len)
+        .map(|i| {
+            let t = i as f32 / FS as f32;
+            let th = t % 0.5;
+            let hit = if t > 0.5 { (-th / 0.01).exp() * r.next() * 0.9 + (-th / 0.15).exp() * 0.5 * (std::f32::consts::TAU * f * th).sin() } else { 0.0 };
+            bed[i] + hit
+        })
+        .collect();
+    // the attack: energy of the first 10 ms of each hit; the ring: the tone 40..100 ms later
+    let measure = |mode: Mode| {
+        let s = Settings { depth: 10.0, attack_ms: 0.5, release_ms: 80.0, mode, ..Settings::default() };
+        let (y, _, lat) = run(&s, &x, &x, None);
+        let (mut att, mut ring, mut n) = (0.0f32, 0.0f32, 0);
+        let mut start = 24000;
+        while start + 4800 < len {
+            // (minus what the quiet bed just before is already cut by)
+            let bg = db(rms(&x[start - 2400..start - 480])) - db(rms(&y[start - 2400 + lat..start - 480 + lat]));
+            att += db(rms(&x[start..start + 480])) - db(rms(&y[start + lat..start + lat + 480])) - bg;
+            ring += db(tone(&x, f, start + 1920, start + 4800)) - db(tone(&y, f, start + 1920 + lat, start + 4800 + lat));
+            n += 1;
+            start += 24000;
+        }
+        (att / n as f32, ring / n as f32)
+    };
+    let (sa, sr) = measure(Mode::Soft);
+    let (ha, hr) = measure(Mode::Hard);
+    eprintln!("TRANSIENT (attack = extra cut over the bed) soft: attack {sa:.2} dB, ring -{sr:.1} dB | hard: attack {ha:.2} dB, ring -{hr:.1} dB");
+    assert!(sa < 1.0, "soft must leave the attack: -{sa:.2} dB");
+    assert!(sr > 6.0, "soft must still cut the ring: -{sr:.1} dB");
+    assert!(ha > sa + 1.0, "hard cuts into the attack more than soft");
+}
+
+#[test]
+fn band_listen_dry_plays_the_band_region() {
+    let len = 48000;
+    let x = signal(len, 71, &[(300.0, 0.3), (5000.0, 0.3)], 0.1);
+    let mut s = Settings { depth: 0.0, ..Settings::default() };
+    s.bands[1] = resosilk::engine::Band { on: true, kind: BandKind::Peak, freq: 300.0, sens: 0.0, q: 2.0, balance: 0.0 };
+    s.band_listen = Some(2);
+    s.listen_dry = true;
+    let (y, _, lat) = run(&s, &x, &x, None);
+    let a = 24000;
+    let low = db(tone(&y, 300.0, a, len)) - db(tone(&x, 300.0, a - lat, len - lat));
+    let high = db(tone(&y, 5000.0, a, len)) - db(tone(&x, 5000.0, a - lat, len - lat));
+    assert!(low.abs() < 1.0, "band centre should pass: {low:.1}");
+    assert!(high < -30.0, "outside the band should be gone: {high:.1}");
+}

@@ -28,3 +28,28 @@ fn hz_text() {
     assert!((parse_hz("2.5 kHz").unwrap() - 2500.0).abs() < 0.01);
     assert_eq!(parse_hz("120 Hz"), Some(120.0));
 }
+
+#[test]
+fn user_presets_with_folders_tags_and_default() {
+    use resosilk::presets::*;
+    let dir = std::env::temp_dir().join(format!("resosilk-test-{}", std::process::id()));
+    std::env::set_var("HOME", &dir);
+    std::env::set_var("USERPROFILE", &dir);
+    let p = SilkParams::default();
+    let snap = factory_snap(&p, &FACTORY[3]);
+    assert_eq!(user_save("Vocals/Bright", "vocal, air", &snap).unwrap(), "Vocals/Bright");
+    assert_eq!(user_save("Plain", "", &snap).unwrap(), "Plain");
+    assert!(user_save("../../evil", "", &snap).is_ok_and(|n| n == "evil"), "no escaping the folder");
+    let list = user_list();
+    let names: Vec<&str> = list.iter().map(|u| u.name.as_str()).collect();
+    assert!(names.contains(&"Vocals/Bright") && names.contains(&"Plain"), "{names:?}");
+    assert_eq!(list.iter().find(|u| u.name == "Vocals/Bright").unwrap().tags, vec!["vocal", "air"]);
+    assert_eq!(user_load("Vocals/Bright").unwrap(), snap);
+    user_delete("Plain");
+    assert!(user_load("Plain").is_none());
+    save_default(&snap).unwrap();
+    assert_eq!(load_default().unwrap(), snap);
+    clear_default();
+    assert!(load_default().is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
